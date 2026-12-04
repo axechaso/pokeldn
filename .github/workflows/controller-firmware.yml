@@ -1,0 +1,35 @@
+name: Controller firmware
+on:
+  pull_request:
+    paths:
+      - 'firmware/pad/**'
+      - '.github/workflows/controller-firmware.yml'
+permissions:
+  contents: read
+jobs:
+  pad:
+    runs-on: ubuntu-24.04
+    container: espressif/idf:v6.1
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: esp32
+            file: pokeldn-pad.bin
+          - target: esp32s3
+            file: pokeldn-pad-s3.bin
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build and verify the merged image
+        shell: bash
+        run: |
+          . "$IDF_PATH/export.sh"
+          cd firmware/pad
+          idf.py set-target ${{ matrix.target }}
+          idf.py build
+          idf.py merge-bin -o "$GITHUB_WORKSPACE/${{ matrix.file }}"
+          python -m esptool --chip ${{ matrix.target }} image-info build/pokeldn_pad.bin
+      - uses: actions/upload-artifact@v7
+        with:
+          name: controller-${{ matrix.target }}
+          path: ${{ matrix.file }}

@@ -33,7 +33,7 @@ def parse_status(raw: bytes) -> Status:
         return Status(bool(mounted), writes)
     playing, done, index, count = struct.unpack_from("<BIHH", raw, 5)
     version, _, extra = raw[14:].partition(b"\0")
-    reason, stage, boots = struct.unpack("<BBH", extra) if len(extra) == 4 else (-1, -1, 0)
+    reason, stage, boots = struct.unpack_from("<BBH", extra) if len(extra) >= 4 else (-1, -1, 0)
     return Status(bool(mounted), writes, bool(playing), done, index, count,
                   version.decode(errors="replace"), reason, stage, boots)
 
