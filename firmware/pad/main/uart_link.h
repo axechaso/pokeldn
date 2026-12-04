@@ -1,6 +1,7 @@
-// Host frames on UART0 for the classic ESP32 controller board (uart_link.c).
 #pragma once
-#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
 
-// `mounted` answers whether the console holds the controller, for the status record.
-void uart_link_start(bool (*mounted)(void));
+void uart_link_start(void);
+size_t bt_status(uint8_t *out, size_t cap);
+int bt_live_report(const uint8_t *report, size_t len);

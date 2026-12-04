@@ -2,11 +2,15 @@
 // Change Grip/Order, with the host on UART0 (docs/hardware_pad.md, The Bluetooth Classic side).
 // Protocol: dekuNukem Nintendo_Switch_Reverse_Engineering (bluetooth_hid_notes, subcommands, spi_flash).
 #include <string.h>
+#include <stdlib.h>
+#include <stdatomic.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "driver/gpio.h"
 #include "nvs_flash.h"
+#include "nvs.h"
 #include "esp_bt.h"
 #include "esp_bt_main.h"
 #include "esp_gap_bt_api.h"
@@ -17,8 +21,10 @@
 #include "player.h"
 #include "uart_link.h"
 #include "pro_report.h"
+#include "bt_input.h"
 
-#define LED_GPIO 2 // the DevKit's blue LED, lit while paired
+#define LED_GPIO 2
+#define BOOT_GPIO 0
 #define PAYLOAD 48 // 0x21 and 0x30 after the report ID
 
 static const char *TAG = "pad"; // compiled out at CONFIG_LOG_DEFAULT_LEVEL_NONE
@@ -45,30 +51,91 @@ static uint8_t descriptor[] = {
     0x30, 0x91, 0x02, 0x85, 0x12, 0x09, 0x12, 0x75, 0x08, 0x95, 0x30, 0x91,
     0x02, 0xc0};
 
-static volatile bool open_, paired, full_mode;
+enum { STARTING, DISCOVERABLE, PAGING, HANDSHAKE, NEUTRAL_PENDING, READY, RECOVERING };
+enum { CONNECT_FAILED = 1, HANDSHAKE_TIMEOUT, HID_FAILED = 5, LINK_LOST };
+
+static atomic_bool open_, paired;
+static atomic_uint session;
+static atomic_uchar phase;
 static uint8_t timer;
 static uint8_t mac[6];
-static QueueHandle_t replies; // 48-byte 0x21 payloads, sent ahead of 0x30
+struct reply_frame {
+    unsigned link;
+    uint8_t payload[PAYLOAD];
+};
+static QueueHandle_t replies;
+static SemaphoreHandle_t transport;
+static atomic_bool sending;
+static atomic_uchar completion;
+enum { SEND_WAITING, SEND_OK, SEND_FAILED };
 
-// The 12 bytes every input report starts with, from the shared HORI-format state.
-static void fill_state(uint8_t *p)
+static portMUX_TYPE peer_lock = portMUX_INITIALIZER_UNLOCKED;
+static uint8_t last_peer[6], connected_peer[6];
+static bool known_peer, acl, forget_pending, disconnect_issued;
+static uint8_t fault, release_fault;
+static uint32_t fault_generation;
+static atomic_uint opened_at;
+static TickType_t phase_started, acl_started, retry_delay, next_retry;
+static TickType_t outstanding_since;
+
+static void set_phase(uint8_t state, TickType_t now)
 {
-    uint8_t r[REPORT_LEN];
-    pad_get_report(r);
-    pro_state(r, timer++, p);
+    phase = state;
+    phase_started = now;
+}
+
+static void record_fault(uint8_t reason)
+{
+    fault = reason;
+    fault_generation++;
+}
+
+static void retry_after(TickType_t now)
+{
+    next_retry = now + retry_delay;
+    retry_delay *= 2;
+    if (retry_delay > pdMS_TO_TICKS(3000))
+        retry_delay = pdMS_TO_TICKS(3000);
+    set_phase(DISCOVERABLE, now);
+}
+
+static void recover(uint8_t reason)
+{
+    taskENTER_CRITICAL(&peer_lock);
+    if (open_ && phase != RECOVERING) {
+        if (reason != release_fault)
+            record_fault(reason);
+        release_fault = 0;
+        set_phase(RECOVERING, xTaskGetTickCount());
+        disconnect_issued = false;
+        bt_input_link(false);
+    }
+    taskEXIT_CRITICAL(&peer_lock);
+}
+
+// Called under peer_lock so STATUS and guarded REPORT see the same fault generation.
+static uint8_t observe_queue_fault(void)
+{
+    uint8_t reason = bt_input_fault();
+    if (reason && !release_fault) {
+        release_fault = reason;
+        record_fault(reason);
+    }
+    return reason;
 }
 
 static void reply(uint8_t ack, uint8_t sub, const uint8_t *data, size_t len)
 {
-    uint8_t p[PAYLOAD] = {0};
-    fill_state(p);
+    struct reply_frame response = {.link = session};
+    uint8_t *p = response.payload;
     p[12] = ack;
     p[13] = sub;
     if (len > PAYLOAD - 14)
         len = PAYLOAD - 14;
     if (len)
         memcpy(p + 14, data, len);
-    xQueueSend(replies, p, 0);
+    if (xQueueSend(replies, &response, 0) != pdTRUE)
+        recover(HID_FAILED);
 }
 
 static void subcommand(const uint8_t *d, uint16_t len)
@@ -76,7 +143,6 @@ static void subcommand(const uint8_t *d, uint16_t len)
     if (len < 10)
         return;
     uint8_t sub = d[9];
-    ESP_LOGI(TAG, "sub %02x arg %02x %02x %02x %02x %02x", sub, d[10], d[11], d[12], d[13], d[14]);
     const uint8_t *arg = d + 10;
     switch (sub) {
     case 0x02: { // device info: firmware 4.00, Pro Controller, MAC, colours from SPI
@@ -97,7 +163,6 @@ static void subcommand(const uint8_t *d, uint16_t len)
         break;
     }
     case 0x03: // input report mode; 0x30 streams full reports
-        full_mode = arg[0] == 0x30;
         reply(0x80, sub, NULL, 0);
         break;
     case 0x04: { // trigger buttons elapsed time, 10 ms units: L and R held 3 s
@@ -111,10 +176,13 @@ static void subcommand(const uint8_t *d, uint16_t len)
         reply(0xA0, sub, m, sizeof(m));
         break;
     }
-    case 0x30: // player lights: the Switch has taken the controller
-        paired = true;
-        pad_stage(7);
-        gpio_set_level(LED_GPIO, 1);
+    case 0x30: // the stock controller marks itself ready when the receiver sets the player lights
+        taskENTER_CRITICAL(&peer_lock);
+        if (open_) {
+            paired = true;
+            pad_stage(7);
+        }
+        taskEXIT_CRITICAL(&peer_lock);
         reply(0x80, sub, NULL, 0);
         break;
     default: // shipment state, IMU, vibration, HOME light, MCU state and the rest: a plain ACK
@@ -122,46 +190,264 @@ static void subcommand(const uint8_t *d, uint16_t len)
     }
 }
 
-// Pacing after friendmaker's Switch Lite profile (classic_bt_controller_transport.cpp, SWITCH_LITE):
-// a 15 ms 0x30 stream congests the link once it enters sniff, and the Switch then drops it.
-#define IDLE_MS 100      // an unchanged 0x30; before the 0x03 mode switch too, or the Switch never starts the handshake
-#define OPEN_QUIET_MS 1000
-#define SNIFF_QUIET_MS 250
-#define CONGESTED_MS 45
-static volatile TickType_t quiet_until;
-
-static void quiet_for(uint32_t ms)
+// Some IDF builds restore a GAP bond without the HID virtual-cable flag. With multiple
+// bonds, only page a receiver that completed the player-light handshake on this board.
+static bool restore_peer(esp_bd_addr_t *address)
 {
-    TickType_t until = xTaskGetTickCount() + pdMS_TO_TICKS(ms);
-    if ((int32_t)(until - quiet_until) > 0)
-        quiet_until = until;
+    int n = esp_bt_gap_get_bond_device_num();
+    if (n == 1)
+        return esp_bt_gap_get_bond_device_list(&n, address) == ESP_OK && n == 1;
+    nvs_handle_t storage;
+    if (n < 1 || nvs_open("pad_bt", NVS_READONLY, &storage) != ESP_OK)
+        return false;
+    size_t len = sizeof(esp_bd_addr_t);
+    esp_err_t err = nvs_get_blob(storage, "last_host", *address, &len);
+    nvs_close(storage);
+    if (err != ESP_OK || len != sizeof(esp_bd_addr_t))
+        return false;
+    esp_bd_addr_t *bonds = calloc(n, sizeof(*bonds));
+    bool found = false;
+    if (bonds && esp_bt_gap_get_bond_device_list(&n, bonds) == ESP_OK) {
+        for (int i = 0; i < n && !found; i++)
+            found = memcmp(bonds[i], *address, len) == 0;
+    }
+    free(bonds);
+    return found;
+}
+
+static void remember_peer(const uint8_t *address)
+{
+    nvs_handle_t storage;
+    if (nvs_open("pad_bt", NVS_READWRITE, &storage) != ESP_OK)
+        return;
+    esp_bd_addr_t saved;
+    size_t len = sizeof(saved);
+    if (address && nvs_get_blob(storage, "last_host", saved, &len) == ESP_OK &&
+        len == sizeof(saved) && memcmp(saved, address, len) == 0) {
+        nvs_close(storage);
+        return;
+    }
+    esp_err_t err = address ? nvs_set_blob(storage, "last_host", address, sizeof(saved))
+                            : nvs_erase_key(storage, "last_host");
+    if (err == ESP_OK)
+        nvs_commit(storage);
+    nvs_close(storage);
+}
+
+// One page at a time, with a discovery window between attempts.
+static void maintain_link(void)
+{
+    static bool button_down;
+    static TickType_t pressed_at;
+    static int last_led = -1;
+    bool pressed = gpio_get_level(BOOT_GPIO) == 0;
+    bool manual = pressed && !button_down;
+    uint8_t address[6];
+    bool connect = false, disconnect = false, restart = false, timeout = false;
+    taskENTER_CRITICAL(&peer_lock);
+    TickType_t now = xTaskGetTickCount();
+    if (manual)
+        pressed_at = now;
+    bool long_press = !pressed && button_down && now - pressed_at >= pdMS_TO_TICKS(2000);
+    button_down = pressed;
+    bool forget = forget_pending;
+    forget_pending = false;
+    if (phase == RECOVERING) {
+        if (!disconnect_issued) {
+            disconnect_issued = true;
+            disconnect = true;
+        } else if (now - phase_started >= pdMS_TO_TICKS(2500)) {
+            restart = true;
+        }
+    } else if (open_ && phase != READY) {
+        timeout = long_press || now - phase_started >= pdMS_TO_TICKS(4000);
+    } else if (!open_ && acl && now - acl_started >= pdMS_TO_TICKS(5000)) {
+        // GAP has no Classic ACL disconnect API. An ACL without HID must not block retries.
+        record_fault(HANDSHAKE_TIMEOUT);
+        restart = true;
+    } else if (phase == PAGING && now - phase_started >= pdMS_TO_TICKS(7000)) {
+        // The controller has a 2 s page timeout. Leaving an unconfirmed attempt in place
+        // forever would block a known receiver. A restart also drains stale stack work.
+        record_fault(CONNECT_FAILED);
+        restart = true;
+    } else if (phase == DISCOVERABLE && !acl && known_peer &&
+               (manual || (int32_t)(now - next_retry) >= 0)) {
+        memcpy(address, last_peer, sizeof(address));
+        set_phase(PAGING, now);
+        connect = true;
+    }
+    int led = phase != STARTING && (phase == READY || ((now / pdMS_TO_TICKS(open_ ? 125 : 500)) & 1));
+    taskEXIT_CRITICAL(&peer_lock);
+
+    if (forget)
+        remember_peer(NULL);
+    if (led != last_led) {
+        gpio_set_level(LED_GPIO, led);
+        last_led = led;
+    }
+    if (restart)
+        esp_restart();
+    if (timeout)
+        recover(HANDSHAKE_TIMEOUT);
+    if (disconnect || connect) {
+        xSemaphoreTake(transport, portMAX_DELAY);
+        if (disconnect && phase == RECOVERING)
+            esp_bt_hid_device_disconnect();
+        if (connect && phase == PAGING && esp_bt_hid_device_connect(address) != ESP_OK) {
+            taskENTER_CRITICAL(&peer_lock);
+            if (phase == PAGING) {
+                record_fault(CONNECT_FAILED);
+                retry_after(xTaskGetTickCount());
+            }
+            taskEXIT_CRITICAL(&peer_lock);
+        }
+        xSemaphoreGive(transport);
+    }
+}
+
+// Bluedroid reports enqueue success first and dispatch success/failure later. A timed-out slot
+// stays reserved until its callback arrives, even across CLOSE/OPEN, so it cannot confirm a
+// different session's packet. Restart only when the stack fails to retire the outstanding slot.
+static bool send_packet(uint8_t id, uint8_t *p, unsigned link)
+{
+    xSemaphoreTake(transport, portMAX_DELAY);
+    if (link != session || !open_ || phase == RECOVERING || sending) {
+        xSemaphoreGive(transport);
+        return false;
+    }
+    completion = SEND_WAITING;
+    sending = true;
+    outstanding_since = xTaskGetTickCount();
+    esp_err_t result = esp_bt_hid_device_send_report(ESP_HIDD_REPORT_TYPE_INTRDATA, id, PAYLOAD, p);
+    if (result != ESP_OK)
+        sending = false;
+    xSemaphoreGive(transport);
+    if (result != ESP_OK)
+        return false;
+
+    while (link == session && phase != RECOVERING && completion == SEND_WAITING) {
+        if (xTaskGetTickCount() - outstanding_since >= pdMS_TO_TICKS(300)) {
+            recover(HID_FAILED);
+            return false;
+        }
+        vTaskDelay(1);
+    }
+    if (completion == SEND_WAITING)
+        return false;
+    bool ok = completion == SEND_OK;
+    sending = false;
+    return link == session && phase != RECOVERING && ok;
+}
+
+static bool send_neutral(uint8_t *p, unsigned link)
+{
+    memset(p, 0, PAYLOAD);
+    pro_state(pad_neutral, timer++, p);
+    return send_packet(0x30, p, link);
 }
 
 static void sender_task(void *arg)
 {
-    uint8_t p[PAYLOAD], sent[9] = {0};
-    TickType_t last = 0;
+    uint8_t p[PAYLOAD], r[REPORT_LEN];
+    struct reply_frame response;
+    bool retry_reply = false;
+    TickType_t failed_since = 0, last_handshake_packet = 0;
+    unsigned link = 0;
+    unsigned failures = 0;
     for (;;) {
-        // A reply goes first; 0x30 waits while the Switch still sets the controller up.
-        if (xQueueReceive(replies, p, pdMS_TO_TICKS(5)) == pdTRUE) {
-            if (open_)
-                esp_bt_hid_device_send_report(ESP_HIDD_REPORT_TYPE_INTRDATA, 0x21, PAYLOAD, p);
-            last = xTaskGetTickCount();
+        maintain_link();
+        if (sending) {
+            if (completion != SEND_WAITING)
+                sending = false;
+            else if (xTaskGetTickCount() - outstanding_since >= pdMS_TO_TICKS(4000))
+                esp_restart();
+            vTaskDelay(1);
             continue;
         }
-        TickType_t now = xTaskGetTickCount();
-        if (!open_ || (int32_t)(quiet_until - now) > 0)
+        if (link != session) {
+            link = session;
+            retry_reply = false;
+            failures = 0;
+            last_handshake_packet = xTaskGetTickCount();
+        }
+        if (!open_ || phase == RECOVERING) {
+            vTaskDelay(pdMS_TO_TICKS(10));
             continue;
-        memset(p, 0, sizeof(p));
-        fill_state(p);
-        bool changed = memcmp(sent, p + 2, sizeof(sent)) != 0;
-        if (!changed && now - last < pdMS_TO_TICKS(IDLE_MS))
+        }
+
+        bool ok;
+        taskENTER_CRITICAL(&peer_lock);
+        uint8_t input_fault = observe_queue_fault();
+        taskEXIT_CRITICAL(&peer_lock);
+        if (phase == READY && input_fault) {
+            // Drop unsent edges before attempting a neutral report. No script or macro can
+            // write until that neutral has completed and a fresh input epoch is enabled.
+            ok = send_neutral(p, link);
+            taskENTER_CRITICAL(&peer_lock);
+            if (link == session && phase == READY && ok) {
+                release_fault = 0;
+                bt_input_link(true);
+            }
+            taskEXIT_CRITICAL(&peer_lock);
+        } else if (retry_reply || xQueueReceive(replies, &response, pdMS_TO_TICKS(2)) == pdTRUE) {
+            if (response.link != link)
+                continue;
+            pad_get_report(r);
+            pro_state(r, timer++, response.payload);
+            ok = send_packet(0x21, response.payload, link);
+            retry_reply = !ok;
+            if (ok) {
+                last_handshake_packet = xTaskGetTickCount();
+                bt_input_replied();
+                taskENTER_CRITICAL(&peer_lock);
+                if (link == session && phase == HANDSHAKE && response.payload[13] == 0x30)
+                    set_phase(NEUTRAL_PENDING, xTaskGetTickCount());
+                taskEXIT_CRITICAL(&peer_lock);
+            }
+        } else if (phase == HANDSHAKE || phase == NEUTRAL_PENDING) {
+            TickType_t now = xTaskGetTickCount();
+            uint8_t send_phase = phase;
+            if (now - opened_at < pdMS_TO_TICKS(1000) ||
+                (send_phase == HANDSHAKE && now - last_handshake_packet < pdMS_TO_TICKS(100)))
+                continue;
+            ok = send_neutral(p, link);
+            if (ok)
+                last_handshake_packet = xTaskGetTickCount();
+            if (ok && send_phase == NEUTRAL_PENDING) {
+                esp_bd_addr_t address;
+                bool remember = false;
+                taskENTER_CRITICAL(&peer_lock);
+                if (link == session && phase == NEUTRAL_PENDING) {
+                    memcpy(address, connected_peer, sizeof(address));
+                    memcpy(last_peer, address, sizeof(last_peer));
+                    known_peer = remember = true;
+                    retry_delay = pdMS_TO_TICKS(450);
+                    bt_input_link(true);
+                    set_phase(READY, xTaskGetTickCount());
+                }
+                taskEXIT_CRITICAL(&peer_lock);
+                if (remember)
+                    remember_peer(address);
+            }
+        } else if (phase == READY && bt_input_next(r)) {
+            memset(p, 0, sizeof(p));
+            pro_state(r, timer++, p);
+            ok = send_packet(0x30, p, link);
+            bt_input_complete(ok);
+        } else {
             continue;
-        if (changed)
-            ESP_LOGI(TAG, "0x30 buttons %02x %02x %02x", p[2], p[3], p[4]);
-        memcpy(sent, p + 2, sizeof(sent));
-        esp_bt_hid_device_send_report(ESP_HIDD_REPORT_TYPE_INTRDATA, 0x30, PAYLOAD, p);
-        last = now;
+        }
+
+        if (ok) {
+            failures = 0;
+        } else {
+            TickType_t now = xTaskGetTickCount();
+            if (failures++ == 0)
+                failed_since = now;
+            if (now - failed_since >= pdMS_TO_TICKS(450))
+                recover(input_fault ? input_fault : HID_FAILED);
+            vTaskDelay(pdMS_TO_TICKS(45));
+        }
     }
 }
 
@@ -183,12 +469,37 @@ static void discoverable(bool on)
                              on ? ESP_BT_GENERAL_DISCOVERABLE : ESP_BT_NON_DISCOVERABLE);
 }
 
+static void close_link(bool forget_peer)
+{
+    xSemaphoreTake(transport, portMAX_DELAY);
+    taskENTER_CRITICAL(&peer_lock);
+    if (open_) {
+        observe_queue_fault();
+        if (phase != RECOVERING)
+            record_fault(LINK_LOST);
+        release_fault = 0;
+        open_ = paired = false;
+        session++;
+        bt_input_link(false);
+        retry_after(xTaskGetTickCount());
+    }
+    if (forget_peer) {
+        known_peer = false;
+        forget_pending = true;
+    }
+    taskEXIT_CRITICAL(&peer_lock);
+    xSemaphoreGive(transport);
+    xQueueReset(replies);
+    pad_stage(5);
+    discoverable(true);
+}
+
 static void hidd_cb(esp_hidd_cb_event_t event, esp_hidd_cb_param_t *param)
 {
     static uint32_t sent, failed;
     if (event == ESP_HIDD_SEND_REPORT_EVT) {
-        if (param->send_report.status != ESP_HIDD_SUCCESS && param->send_report.reason == 8)
-            quiet_for(CONGESTED_MS);
+        if (sending)
+            completion = param->send_report.status == ESP_HIDD_SUCCESS ? SEND_OK : SEND_FAILED;
         if (param->send_report.status != ESP_HIDD_SUCCESS && failed++ % 50 == 0)
             ESP_LOGW(TAG, "send %02x failed status %d reason %d (%lu ok)", param->send_report.report_id,
                      param->send_report.status, param->send_report.reason, (unsigned long)sent);
@@ -206,30 +517,65 @@ static void hidd_cb(esp_hidd_cb_event_t event, esp_hidd_cb_param_t *param)
             esp_bt_hid_device_register_app(&app, &qos, &qos);
         break;
     case ESP_HIDD_REGISTER_APP_EVT: {
-        pad_stage(5);
+        if (param->register_app.status != ESP_HIDD_SUCCESS)
+            break;
+        esp_bd_addr_t address;
+        bool have_address = param->register_app.in_use;
+        if (have_address)
+            memcpy(address, param->register_app.bd_addr, sizeof(address));
+        else
+            have_address = restore_peer(&address);
         esp_bt_cod_t cod = {.service = 1, .major = 5, .minor = 2}; // 0x002508, a gamepad
         esp_bt_gap_set_cod(cod, ESP_BT_SET_COD_ALL);
         discoverable(true);
-        if (param->register_app.in_use) // a Switch it paired with before: reconnect to it
-            esp_bt_hid_device_connect(param->register_app.bd_addr);
+        taskENTER_CRITICAL(&peer_lock);
+        known_peer = have_address;
+        if (known_peer)
+            memcpy(last_peer, address, sizeof(last_peer));
+        retry_delay = pdMS_TO_TICKS(450);
+        TickType_t now = xTaskGetTickCount();
+        next_retry = now + (param->register_app.in_use ? 0 : retry_delay);
+        set_phase(DISCOVERABLE, now);
+        taskEXIT_CRITICAL(&peer_lock);
+        esp_bt_gap_set_page_timeout(3200); // 0.625 ms per slot
+        pad_stage(5);
         break;
     }
     case ESP_HIDD_OPEN_EVT:
         ESP_LOGI(TAG, "open status %d conn %d", param->open.status, param->open.conn_status);
-        if (param->open.conn_status == ESP_HIDD_CONN_STATE_CONNECTED) {
+        if (param->open.status == ESP_HIDD_SUCCESS && param->open.conn_status == ESP_HIDD_CONN_STATE_CONNECTED) {
+            xSemaphoreTake(transport, portMAX_DELAY);
+            taskENTER_CRITICAL(&peer_lock);
+            if (!open_) {
+                bt_input_link(false);
+                memcpy(connected_peer, param->open.bd_addr, sizeof(connected_peer));
+                session++;
+                paired = false;
+                opened_at = xTaskGetTickCount();
+                open_ = true;
+                set_phase(HANDSHAKE, opened_at);
+            }
+            taskEXIT_CRITICAL(&peer_lock);
+            xSemaphoreGive(transport);
             pad_stage(6);
-            quiet_for(OPEN_QUIET_MS);
             discoverable(false);
-            full_mode = paired = false;
-            open_ = true;
+        } else if (param->open.conn_status == ESP_HIDD_CONN_STATE_DISCONNECTED) {
+            taskENTER_CRITICAL(&peer_lock);
+            if (phase == PAGING) {
+                record_fault(CONNECT_FAILED);
+                retry_after(xTaskGetTickCount());
+            }
+            taskEXIT_CRITICAL(&peer_lock);
         }
         break;
     case ESP_HIDD_CLOSE_EVT:
         ESP_LOGI(TAG, "close status %d conn %d", param->close.status, param->close.conn_status);
-        open_ = paired = full_mode = false;
-        gpio_set_level(LED_GPIO, 0);
-        pad_disconnected();
-        discoverable(true);
+        if (param->close.conn_status == ESP_HIDD_CONN_STATE_DISCONNECTED && open_)
+            close_link(false);
+        break;
+    case ESP_HIDD_VC_UNPLUG_EVT:
+        if (param->vc_unplug.status == ESP_HIDD_SUCCESS)
+            close_link(true);
         break;
     case ESP_HIDD_INTR_DATA_EVT:
         if (param->intr_data.report_id == 0x01)
@@ -248,14 +594,35 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
         break;
     case ESP_BT_GAP_ACL_CONN_CMPL_STAT_EVT:
         ESP_LOGI(TAG, "acl up status %d", param->acl_conn_cmpl_stat.stat);
+        taskENTER_CRITICAL(&peer_lock);
+        if (param->acl_conn_cmpl_stat.stat == ESP_BT_STATUS_SUCCESS) {
+            if (!acl)
+                acl_started = xTaskGetTickCount();
+            acl = true;
+        } else if (phase == PAGING && memcmp(last_peer, param->acl_conn_cmpl_stat.bda, sizeof(last_peer)) == 0) {
+            record_fault(CONNECT_FAILED);
+            retry_after(xTaskGetTickCount());
+        }
+        taskEXIT_CRITICAL(&peer_lock);
         break;
-    case ESP_BT_GAP_ACL_DISCONN_CMPL_STAT_EVT:
+    case ESP_BT_GAP_ACL_DISCONN_CMPL_STAT_EVT: {
         ESP_LOGI(TAG, "acl down reason 0x%02x", param->acl_disconn_cmpl_stat.reason);
+        taskENTER_CRITICAL(&peer_lock);
+        acl = false;
+        bool lost_hid = open_ && memcmp(connected_peer, param->acl_disconn_cmpl_stat.bda, sizeof(connected_peer)) == 0;
+        if (phase == PAGING && memcmp(last_peer, param->acl_disconn_cmpl_stat.bda, sizeof(last_peer)) == 0) {
+            record_fault(CONNECT_FAILED);
+            retry_after(xTaskGetTickCount());
+        }
+        taskEXIT_CRITICAL(&peer_lock);
+        if (lost_hid)
+            close_link(false);
         break;
+    }
     case ESP_BT_GAP_MODE_CHG_EVT:
         ESP_LOGI(TAG, "mode %d", param->mode_chg.mode);
         if (param->mode_chg.mode != ESP_BT_PM_MD_ACTIVE)
-            quiet_for(SNIFF_QUIET_MS);
+            bt_input_sniff();
         break;
     case ESP_BT_GAP_CFM_REQ_EVT:
         esp_bt_gap_ssp_confirm_reply(param->cfm_req.bda, true);
@@ -275,9 +642,49 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
     }
 }
 
-static bool mounted(void)
+size_t bt_status(uint8_t *out, size_t cap)
 {
-    return paired;
+    uint8_t extension[12] = {0x42, 0x52, 1};
+    taskENTER_CRITICAL(&peer_lock);
+    uint8_t input_fault = observe_queue_fault();
+    bool mounted = paired && phase != RECOVERING;
+    extension[3] = input_fault ? RECOVERING : phase;
+    extension[4] = fault;
+    extension[5] = phase == READY && !input_fault;
+    if (extension[5] && bt_input_drained())
+        extension[5] |= 2;
+    uint16_t link = session;
+    memcpy(extension + 6, &link, sizeof(link));
+    memcpy(extension + 8, &fault_generation, sizeof(fault_generation));
+    taskEXIT_CRITICAL(&peer_lock);
+    size_t len = pad_status(out, cap, mounted);
+    if (!len || cap - len < sizeof(extension))
+        return 0;
+    memcpy(out + len, extension, sizeof(extension));
+    return len + sizeof(extension);
+}
+
+int bt_live_report(const uint8_t *report, size_t len)
+{
+    if (len != REPORT_LEN && len != REPORT_LEN + 6)
+        return PAD_BAD_LENGTH;
+
+    taskENTER_CRITICAL(&peer_lock);
+    int rc = PAD_REFUSED;
+    bool failed = observe_queue_fault() != 0;
+    if (len == REPORT_LEN) {
+        rc = pad_live_report(report);
+    } else {
+        uint16_t link;
+        uint32_t generation;
+        memcpy(&link, report + REPORT_LEN, sizeof(link));
+        memcpy(&generation, report + REPORT_LEN + sizeof(link), sizeof(generation));
+        if (!failed && !pad_playing() && phase == READY && link == (uint16_t)session && generation == fault_generation)
+            rc = pad_live_report(report);
+    }
+    observe_queue_fault();
+    taskEXIT_CRITICAL(&peer_lock);
+    return rc;
 }
 
 // Classic boards reset into the ROM loader through their serial chip's DTR/RTS; a restart is enough.
@@ -292,8 +699,14 @@ void app_main(void)
     gpio_reset_pin(LED_GPIO);
     gpio_set_direction(LED_GPIO, GPIO_MODE_OUTPUT);
     gpio_set_level(LED_GPIO, 0);
-    replies = xQueueCreate(8, PAYLOAD);
-    uart_link_start(mounted);
+    gpio_reset_pin(BOOT_GPIO);
+    gpio_set_direction(BOOT_GPIO, GPIO_MODE_INPUT);
+    gpio_set_pull_mode(BOOT_GPIO, GPIO_PULLUP_ONLY);
+    replies = xQueueCreate(8, sizeof(struct reply_frame));
+    transport = xSemaphoreCreateMutex();
+    configASSERT(replies && transport);
+    bt_input_link(false);
+    uart_link_start();
 
     esp_err_t err = nvs_flash_init(); // Bluedroid keeps the Switch's link key here
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {

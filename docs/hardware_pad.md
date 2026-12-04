@@ -81,16 +81,17 @@ first five bytes only.
 | `0x13` stop | | stops it and releases every button |
 | `0xB0` download | | restarts the chip into the ROM loader |
 
-The program holds 8192 entries. Entries before the loop start play once; the rest repeat. The player
-waits with `vTaskDelayUntil` on the 1 kHz tick, so holds add up without drift.
+The program holds 8192 entries. Entries before the loop start play once and the rest repeat.
+The player uses absolute deadlines on the 1 kHz tick. STOP interrupts the current hold,
+discards pending classic radio reports and requests a neutral report before acknowledging the
+command. A classic radio queue failure or disconnect stops the macro.
 
 Trap: through bleak on macOS a write without response is lost when CoreBluetooth's queue is full, and
 bleak never reads `canSendWriteWithoutResponse` (67 of 300 back-to-back reports arrive).
 `pokeldn.pad.link` waits for that flag before each report write (2.4 ms a report, none lost) and
 writes with a response, 60 ms each, where the flag does not exist or stays false for a second.
 
-A disconnect returns the report to neutral, so a host that vanishes leaves no button held; a playing
-macro keeps going.
+On the S3, a disconnect returns the report to neutral while an onboard macro can keep running.
 
 ## The serial side
 
@@ -103,11 +104,29 @@ the board answers nothing.
 
 | type | direction | payload |
 |---|---|---|
-| `0x01` | to the board | the 8-byte report; answered by `0x81` |
+| `0x01` | to the board | the 8-byte report with optional session guard; answered by `0x81` |
 | `0x02` | to the board | none; answered by `0x82` with the status record |
 | `0x03` | to the board | a command, as on the control characteristic; answered by `0x81` |
 | `0x81` | to the host | result i8: 0, -1 bad length, -2 refused |
 | `0x82` | to the host | the status record; mounted means the Switch set the player lights |
+
+The classic board appends the following 12 bytes after the four boot diagnostics that follow
+the version's NUL. Multi-byte integers are little-endian.
+
+| Offset | Field |
+|---|---|
+| 0–2 | `42 52 01`, signature and layout version |
+| 3 | Phase 0 starting, 1 discoverable or backing off, 2 paging, 3 HID handshake, 4 neutral pending, 5 ready, 6 recovering |
+| 4 | Last fault 0 none, 1 connect failed, 2 handshake deadline, 3 queue full, 4 queue age exceeded, 5 HID send failed or timed out, 6 link lost |
+| 5 | Flags with bit 0 ready and bit 1 indicating the input queue and safety release have drained |
+| 6–7 | HID session, increments on open and loss |
+| 8–11 | Fault generation, increments with each fault |
+
+The guarded REPORT adds the session u16 and fault generation u32 to the existing eight-byte
+payload. The board accepts it only for a ready session with matching values. An eight-byte
+neutral can be used for legacy probing or release. A successful REPORT acknowledges input
+admission. At script completion, wait for the drained flag. During playback, compare the boot
+counter, session and fault generation.
 
 The host opens the port with DTR and RTS low. A DevKit's CP2102 still restarts the board when the
 port opens on macOS, and a request sent during the boot is lost; the host repeats the status request
@@ -124,18 +143,30 @@ descriptor, service "Wireless Gamepad", provider "Nintendo", subclass 0x08, clas
 reads, 0x03 report mode, 0x04 trigger times, 0x21 MCU configuration, a plain ACK for the rest; 0x30
 (player lights) marks the controller as taken. A reply goes out ahead of any 0x30.
 
-The 0x30 report goes out at once when the buttons or sticks change and otherwise every 100 ms, from
-the moment the link opens; the Switch starts no handshake while the board sends none. The board waits
-1 s after the link opens, 250 ms after a change to sniff mode and 45 ms after a send refused as
-congested (reason 8): friendmaker's Switch Lite values (`classic_bt_controller_transport.cpp`,
-`SWITCH_LITE`). Trap: a 0x30 every 15 ms congests the link and the Switch disconnects (HCI 0x13)
-within 20 s of the player lights.
+The classic pad retains up to 32 distinct input states in arrival order from the serial link and
+macro player. Distinct reports keep their arrival spacing with 5 ms of scheduling slack and a
+15 ms minimum dwell. Bluedroid completion advances the queue. The receiver and game have
+their own sampling clocks. A full queue, a report past its 500 ms delivery budget, or prolonged
+radio failure invalidates queued input and requests a neutral release. STOP acknowledges
+once the priority release has been queued. An unchanged controller sends a heartbeat every
+100 ms. Subcommand replies carry the last completed state. After opening HID, the board waits
+1 s before sending neutral heartbeats and becomes ready only after a neutral report completes
+following the player-light reply. Entering sniff mode holds ordinary input reports for 250 ms.
+A tap that completes during that period stays in the queue.
 
 The Switch's handshake, in order: 0x02, 0x08, 0x10 at 0x6000 and 0x6050, 0x03 (0x30), 0x04, 0x10 at
 0x6080, 0x6098, 0x8010, 0x603D, 0x6020, 0x40, 0x30 (0), 0x48, 0x21, 0x30 (player 1).
 
-A bonded board reconnects to its Switch at boot. Flashing the merged image overwrites the NVS
-partition and with it the bond: pair again from Change Grip/Order.
+GPIO2 on the external classic ESP32 blinks slowly while waiting for a receiver, quickly during
+the HID handshake, and stays lit after receiving the player-light command, as in 1.3.0. A previously paired
+pad retries one page at a time with discovery windows of 450 ms to 3 s between attempts. Press
+BOOT briefly to advance the next retry while discoverable. A single existing Classic bond can
+be restored on upgrade. The pad remembers the last receiver to complete the handshake and
+neutral report, and keeps pairing across normal disconnects. The HID virtual-cable host is
+paged at boot. A host restored from a GAP bond gets an initial 450 ms discovery window. If an
+open HID link stalls in the handshake, the board disconnects and resumes discovery. An ACL
+that never opens HID or a stalled controller that cannot finish a disconnect can restart the
+board with the bond retained.
 
 `pro_report.c` maps the shared report onto the Pro Controller's bytes (dekuNukem
 `bluetooth_hid_notes.md`): sticks 0x800 at rest, 0x700 either way, matching the factory calibration

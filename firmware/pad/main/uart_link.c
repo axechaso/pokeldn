@@ -13,8 +13,6 @@
 
 enum { REPORT = 0x01, STATUS = 0x02, COMMAND = 0x03, RESULT = 0x81, STATUS_REPLY = 0x82 };
 
-static bool (*mounted_fn)(void);
-
 static void send_frame(uint8_t kind, const uint8_t *payload, size_t len)
 {
     uint8_t head[5] = {0xA5, 0x5A, (uint8_t)(len + 1), (uint8_t)((len + 1) >> 8), kind};
@@ -35,15 +33,10 @@ static void reply(int8_t rc)
 static void handle(uint8_t kind, const uint8_t *p, size_t len)
 {
     if (kind == REPORT) {
-        if (len != REPORT_LEN) {
-            reply(PAD_BAD_LENGTH);
-            return;
-        }
-        pad_live_report(p);
-        reply(0);
+        reply((int8_t)bt_live_report(p, len));
     } else if (kind == STATUS) {
         uint8_t s[64];
-        size_t n = pad_status(s, sizeof(s), mounted_fn && mounted_fn());
+        size_t n = bt_status(s, sizeof(s));
         send_frame(STATUS_REPLY, s, n);
     } else if (kind == COMMAND) {
         reply((int8_t)pad_command(p, len));
@@ -76,9 +69,8 @@ static void uart_task(void *arg)
     }
 }
 
-void uart_link_start(bool (*mounted)(void))
+void uart_link_start(void)
 {
-    mounted_fn = mounted;
     uart_config_t cfg = {
         .baud_rate = BAUD,
         .data_bits = UART_DATA_8_BITS,
