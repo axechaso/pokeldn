@@ -111,6 +111,14 @@ uint8_t bt_input_fault(void)
     return reason;
 }
 
+void bt_input_abort(uint8_t reason)
+{
+    taskENTER_CRITICAL(&lock);
+    if (online && !fault)
+        fail(reason);
+    taskEXIT_CRITICAL(&lock);
+}
+
 bool bt_input_drained(void)
 {
     taskENTER_CRITICAL(&lock);

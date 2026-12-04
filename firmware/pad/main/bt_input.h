@@ -11,6 +11,7 @@ void bt_input_latest(uint8_t *out);
 void bt_input_link(bool up);
 bool bt_input_session(uint32_t *out);
 uint8_t bt_input_fault(void);
+void bt_input_abort(uint8_t reason);
 bool bt_input_drained(void);
 void bt_input_sniff(void);
 void bt_input_replied(void);

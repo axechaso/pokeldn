@@ -97,6 +97,19 @@ int main(void)
     bt_input_complete(true);
     bt_input_link(true);
 
+    // Sustained HID errors can invalidate the next edge while preserving a safety release.
+    assert(bt_input_write(right, NULL));
+    expect(right);
+    bt_input_complete(false);
+    bt_input_abort(5);
+    assert(bt_input_fault() == 5);
+    assert(!bt_input_write(left, NULL));
+    now += 45;
+    expect(pad_neutral);
+    bt_input_complete(true);
+    assert(bt_input_drained());
+    bt_input_link(true);
+
     // STOP replaces an in-flight edge with a neutral and preserves newer valid writes.
     assert(bt_input_write(right, NULL));
     expect(right);

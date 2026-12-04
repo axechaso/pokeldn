@@ -1,6 +1,5 @@
 name: Controller firmware
 on:
-  workflow_call:
   pull_request:
     paths:
       - 'firmware/pad/**'

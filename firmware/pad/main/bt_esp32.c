@@ -11,6 +11,7 @@
 #include "driver/gpio.h"
 #include "nvs_flash.h"
 #include "nvs.h"
+#include "esp_attr.h"
 #include "esp_bt.h"
 #include "esp_bt_main.h"
 #include "esp_gap_bt_api.h"
@@ -71,8 +72,10 @@ enum { SEND_WAITING, SEND_OK, SEND_FAILED };
 
 static portMUX_TYPE peer_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t last_peer[6], connected_peer[6];
-static bool known_peer, acl, forget_pending, disconnect_issued;
+static bool known_peer, forget_pending, disconnect_issued;
+static unsigned acl_count;
 static uint8_t fault, release_fault;
+RTC_NOINIT_ATTR static uint32_t restart_fault;
 static uint32_t fault_generation;
 static atomic_uint opened_at;
 static TickType_t phase_started, acl_started, retry_delay, next_retry;
@@ -88,6 +91,12 @@ static void record_fault(uint8_t reason)
 {
     fault = reason;
     fault_generation++;
+}
+
+static void restart_link(uint8_t reason)
+{
+    restart_fault = reason;
+    esp_restart();
 }
 
 static void retry_after(TickType_t now)
@@ -243,7 +252,8 @@ static void maintain_link(void)
     bool pressed = gpio_get_level(BOOT_GPIO) == 0;
     bool manual = pressed && !button_down;
     uint8_t address[6];
-    bool connect = false, disconnect = false, restart = false, timeout = false;
+    bool connect = false, disconnect = false, timeout = false;
+    uint8_t restart_reason = 0;
     taskENTER_CRITICAL(&peer_lock);
     TickType_t now = xTaskGetTickCount();
     if (manual)
@@ -257,20 +267,20 @@ static void maintain_link(void)
             disconnect_issued = true;
             disconnect = true;
         } else if (now - phase_started >= pdMS_TO_TICKS(2500)) {
-            restart = true;
+            restart_reason = fault;
         }
     } else if (open_ && phase != READY) {
         timeout = long_press || now - phase_started >= pdMS_TO_TICKS(4000);
-    } else if (!open_ && acl && now - acl_started >= pdMS_TO_TICKS(5000)) {
+    } else if (!open_ && acl_count && now - acl_started >= pdMS_TO_TICKS(5000)) {
         // GAP has no Classic ACL disconnect API. An ACL without HID must not block retries.
         record_fault(HANDSHAKE_TIMEOUT);
-        restart = true;
+        restart_reason = fault;
     } else if (phase == PAGING && now - phase_started >= pdMS_TO_TICKS(7000)) {
         // The controller has a 2 s page timeout. Leaving an unconfirmed attempt in place
         // forever would block a known receiver. A restart also drains stale stack work.
         record_fault(CONNECT_FAILED);
-        restart = true;
-    } else if (phase == DISCOVERABLE && !acl && known_peer &&
+        restart_reason = fault;
+    } else if (phase == DISCOVERABLE && !acl_count && known_peer &&
                (manual || (int32_t)(now - next_retry) >= 0)) {
         memcpy(address, last_peer, sizeof(address));
         set_phase(PAGING, now);
@@ -285,8 +295,8 @@ static void maintain_link(void)
         gpio_set_level(LED_GPIO, led);
         last_led = led;
     }
-    if (restart)
-        esp_restart();
+    if (restart_reason)
+        restart_link(restart_reason);
     if (timeout)
         recover(HANDSHAKE_TIMEOUT);
     if (disconnect || connect) {
@@ -360,7 +370,7 @@ static void sender_task(void *arg)
             if (completion != SEND_WAITING)
                 sending = false;
             else if (xTaskGetTickCount() - outstanding_since >= pdMS_TO_TICKS(4000))
-                esp_restart();
+                restart_link(HID_FAILED);
             vTaskDelay(1);
             continue;
         }
@@ -444,8 +454,12 @@ static void sender_task(void *arg)
             TickType_t now = xTaskGetTickCount();
             if (failures++ == 0)
                 failed_since = now;
-            if (now - failed_since >= pdMS_TO_TICKS(450))
-                recover(input_fault ? input_fault : HID_FAILED);
+            if (link == session && now - failed_since >= pdMS_TO_TICKS(450)) {
+                if (phase == READY && !input_fault)
+                    bt_input_abort(HID_FAILED);
+                else
+                    recover(input_fault ? input_fault : HID_FAILED);
+            }
             vTaskDelay(pdMS_TO_TICKS(45));
         }
     }
@@ -481,7 +495,8 @@ static void close_link(bool forget_peer)
         open_ = paired = false;
         session++;
         bt_input_link(false);
-        retry_after(xTaskGetTickCount());
+        acl_started = xTaskGetTickCount();
+        retry_after(acl_started);
     }
     if (forget_peer) {
         known_peer = false;
@@ -596,9 +611,8 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
         ESP_LOGI(TAG, "acl up status %d", param->acl_conn_cmpl_stat.stat);
         taskENTER_CRITICAL(&peer_lock);
         if (param->acl_conn_cmpl_stat.stat == ESP_BT_STATUS_SUCCESS) {
-            if (!acl)
+            if (acl_count++ == 0)
                 acl_started = xTaskGetTickCount();
-            acl = true;
         } else if (phase == PAGING && memcmp(last_peer, param->acl_conn_cmpl_stat.bda, sizeof(last_peer)) == 0) {
             record_fault(CONNECT_FAILED);
             retry_after(xTaskGetTickCount());
@@ -608,7 +622,8 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
     case ESP_BT_GAP_ACL_DISCONN_CMPL_STAT_EVT: {
         ESP_LOGI(TAG, "acl down reason 0x%02x", param->acl_disconn_cmpl_stat.reason);
         taskENTER_CRITICAL(&peer_lock);
-        acl = false;
+        if (acl_count)
+            acl_count--;
         bool lost_hid = open_ && memcmp(connected_peer, param->acl_disconn_cmpl_stat.bda, sizeof(connected_peer)) == 0;
         if (phase == PAGING && memcmp(last_peer, param->acl_disconn_cmpl_stat.bda, sizeof(last_peer)) == 0) {
             record_fault(CONNECT_FAILED);
@@ -696,6 +711,9 @@ void pad_enter_loader(void)
 void app_main(void)
 {
     pad_init();
+    if (esp_reset_reason() == ESP_RST_SW && restart_fault >= CONNECT_FAILED && restart_fault <= LINK_LOST)
+        record_fault(restart_fault);
+    restart_fault = 0;
     gpio_reset_pin(LED_GPIO);
     gpio_set_direction(LED_GPIO, GPIO_MODE_OUTPUT);
     gpio_set_level(LED_GPIO, 0);
