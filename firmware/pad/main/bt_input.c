@@ -76,7 +76,7 @@ void bt_input_neutral(void)
 void bt_input_latest(uint8_t *out)
 {
     taskENTER_CRITICAL(&lock);
-    memcpy(out, priority_neutral ? pad_neutral : committed, REPORT_LEN);
+    memcpy(out, committed, REPORT_LEN);
     taskEXIT_CRITICAL(&lock);
 }
 
@@ -151,17 +151,19 @@ static bool prepare(uint8_t *out, TickType_t now)
     if (now - backoff_at < backoff_ticks)
         return false;
     backoff_ticks = 0;
+    bool quiet = now - sniff_at < sniff_ticks;
     if (priority_neutral) {
         memcpy(out, pad_neutral, REPORT_LEN);
-    } else if (fault || now - sniff_at < sniff_ticks) {
+    } else if (fault) {
         return false;
     } else if (count) {
         const struct change *c = &changes[head % CAPACITY];
         if (delivered) {
-            // Replay the original dwell after a delay, with 5 ms slack for sender jitter.
+            // Preserve a sparse hold from successful delivery, including one delayed by
+            // congestion. Fast streams get bounded slack so scheduler jitter cannot accumulate.
             TickType_t gap = c->at - last_input;
             TickType_t slack = pdMS_TO_TICKS(5);
-            if (gap > slack)
+            if (gap > slack && gap <= pdMS_TO_TICKS(50))
                 gap -= slack;
             if (gap < pdMS_TO_TICKS(15))
                 gap = pdMS_TO_TICKS(15);
@@ -173,7 +175,7 @@ static bool prepare(uint8_t *out, TickType_t now)
         }
         memcpy(out, c->report, REPORT_LEN);
     } else {
-        if (now - last_packet < pdMS_TO_TICKS(100))
+        if (quiet || now - last_packet < pdMS_TO_TICKS(100))
             return false;
         memcpy(out, committed, REPORT_LEN);
     }

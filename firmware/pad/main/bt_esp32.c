@@ -11,7 +11,6 @@
 #include "driver/gpio.h"
 #include "nvs_flash.h"
 #include "nvs.h"
-#include "esp_attr.h"
 #include "esp_bt.h"
 #include "esp_bt_main.h"
 #include "esp_gap_bt_api.h"
@@ -23,6 +22,7 @@
 #include "uart_link.h"
 #include "pro_report.h"
 #include "bt_input.h"
+#include "bt_link_policy.h"
 
 #define LED_GPIO 2
 #define BOOT_GPIO 0
@@ -52,7 +52,6 @@ static uint8_t descriptor[] = {
     0x30, 0x91, 0x02, 0x85, 0x12, 0x09, 0x12, 0x75, 0x08, 0x95, 0x30, 0x91,
     0x02, 0xc0};
 
-enum { STARTING, DISCOVERABLE, PAGING, HANDSHAKE, NEUTRAL_PENDING, READY, RECOVERING };
 enum { CONNECT_FAILED = 1, HANDSHAKE_TIMEOUT, HID_FAILED = 5, LINK_LOST };
 
 static atomic_bool open_, paired;
@@ -67,15 +66,16 @@ struct reply_frame {
 static QueueHandle_t replies;
 static SemaphoreHandle_t transport;
 static atomic_bool sending;
-static atomic_uchar completion;
+static atomic_uchar completion, expected_report_id;
 enum { SEND_WAITING, SEND_OK, SEND_FAILED };
 
 static portMUX_TYPE peer_lock = portMUX_INITIALIZER_UNLOCKED;
 static uint8_t last_peer[6], connected_peer[6];
-static bool known_peer, forget_pending, disconnect_issued;
+static bool known_peer, forget_pending, disconnect_issued, recycling_hid;
 static unsigned acl_count;
 static uint8_t fault, release_fault;
-RTC_NOINIT_ATTR static uint32_t restart_fault;
+static uint8_t sent_hat = 8;
+static uint32_t right_down, right_up, left_down, left_up, hid_errors;
 static uint32_t fault_generation;
 static atomic_uint opened_at;
 static TickType_t phase_started, acl_started, retry_delay, next_retry;
@@ -91,12 +91,6 @@ static void record_fault(uint8_t reason)
 {
     fault = reason;
     fault_generation++;
-}
-
-static void restart_link(uint8_t reason)
-{
-    restart_fault = reason;
-    esp_restart();
 }
 
 static void retry_after(TickType_t now)
@@ -252,8 +246,6 @@ static void maintain_link(void)
     bool pressed = gpio_get_level(BOOT_GPIO) == 0;
     bool manual = pressed && !button_down;
     uint8_t address[6];
-    bool connect = false, disconnect = false, timeout = false;
-    uint8_t restart_reason = 0;
     taskENTER_CRITICAL(&peer_lock);
     TickType_t now = xTaskGetTickCount();
     if (manual)
@@ -262,29 +254,47 @@ static void maintain_link(void)
     button_down = pressed;
     bool forget = forget_pending;
     forget_pending = false;
-    if (phase == RECOVERING) {
-        if (!disconnect_issued) {
-            disconnect_issued = true;
-            disconnect = true;
-        } else if (now - phase_started >= pdMS_TO_TICKS(2500)) {
-            restart_reason = fault;
-        }
-    } else if (open_ && phase != READY) {
-        timeout = long_press || now - phase_started >= pdMS_TO_TICKS(4000);
-    } else if (!open_ && acl_count && now - acl_started >= pdMS_TO_TICKS(5000)) {
-        // GAP has no Classic ACL disconnect API. An ACL without HID must not block retries.
-        record_fault(HANDSHAKE_TIMEOUT);
-        restart_reason = fault;
-    } else if (phase == PAGING && now - phase_started >= pdMS_TO_TICKS(7000)) {
-        // The controller has a 2 s page timeout. Leaving an unconfirmed attempt in place
-        // forever would block a known receiver. A restart also drains stale stack work.
-        record_fault(CONNECT_FAILED);
-        restart_reason = fault;
-    } else if (phase == DISCOVERABLE && !acl_count && known_peer &&
-               (manual || (int32_t)(now - next_retry) >= 0)) {
+    const struct bt_link_watch watch = {
+        .phase = phase,
+        .recycling_hid = recycling_hid,
+        .disconnect_issued = disconnect_issued,
+        .stale_submission = sending && completion == SEND_WAITING &&
+                            now - outstanding_since >= pdMS_TO_TICKS(1500),
+        .known_peer = known_peer,
+        .active_acl = acl_count != 0,
+        .press = manual,
+        .long_press = long_press,
+        .now = now,
+        .phase_started = phase_started,
+        .acl_started = acl_started,
+        .next_retry = next_retry,
+    };
+    enum bt_link_action action = bt_link_action(&watch);
+    switch (action) {
+    case START_PAGE:
         memcpy(address, last_peer, sizeof(address));
         set_phase(PAGING, now);
-        connect = true;
+        break;
+    case END_PAGE:
+        // A receiver that is off can miss a page or a completion event. Keep scan
+        // enabled and let Bluedroid serialize any subsequent requests.
+        record_fault(CONNECT_FAILED);
+        retry_after(now);
+        break;
+    case CLOSE_HID:
+        disconnect_issued = true;
+        break;
+    case RECYCLE_HID:
+        if (open_)
+            session++;
+        open_ = paired = false;
+        sent_hat = 8;
+        bt_input_link(false);
+        recycling_hid = true;
+        set_phase(RECOVERING, now);
+        break;
+    default:
+        break;
     }
     int led = phase != STARTING && (phase == READY || ((now / pdMS_TO_TICKS(open_ ? 125 : 500)) & 1));
     taskEXIT_CRITICAL(&peer_lock);
@@ -295,18 +305,19 @@ static void maintain_link(void)
         gpio_set_level(LED_GPIO, led);
         last_led = led;
     }
-    if (restart_reason)
-        restart_link(restart_reason);
-    if (timeout)
+    if (action == RECYCLE_HID) {
+        xQueueReset(replies);
+        esp_bt_hid_device_deinit();
+    }
+    if (action == FAIL_HANDSHAKE)
         recover(HANDSHAKE_TIMEOUT);
-    if (disconnect || connect) {
+    if (action == CLOSE_HID || action == START_PAGE) {
         xSemaphoreTake(transport, portMAX_DELAY);
-        if (disconnect && phase == RECOVERING)
+        if (action == CLOSE_HID && phase == RECOVERING)
             esp_bt_hid_device_disconnect();
-        if (connect && phase == PAGING && esp_bt_hid_device_connect(address) != ESP_OK) {
+        if (action == START_PAGE && phase == PAGING && esp_bt_hid_device_connect(address) != ESP_OK) {
             taskENTER_CRITICAL(&peer_lock);
             if (phase == PAGING) {
-                record_fault(CONNECT_FAILED);
                 retry_after(xTaskGetTickCount());
             }
             taskEXIT_CRITICAL(&peer_lock);
@@ -317,7 +328,7 @@ static void maintain_link(void)
 
 // Bluedroid reports enqueue success first and dispatch success/failure later. A timed-out slot
 // stays reserved until its callback arrives, even across CLOSE/OPEN, so it cannot confirm a
-// different session's packet. Restart only when the stack fails to retire the outstanding slot.
+// different session's packet. Recovery drains the HID profile without restarting USB/UART.
 static bool send_packet(uint8_t id, uint8_t *p, unsigned link)
 {
     xSemaphoreTake(transport, portMAX_DELAY);
@@ -326,18 +337,26 @@ static bool send_packet(uint8_t id, uint8_t *p, unsigned link)
         return false;
     }
     completion = SEND_WAITING;
+    expected_report_id = id;
     sending = true;
     outstanding_since = xTaskGetTickCount();
     esp_err_t result = esp_bt_hid_device_send_report(ESP_HIDD_REPORT_TYPE_INTRDATA, id, PAYLOAD, p);
     if (result != ESP_OK)
         sending = false;
     xSemaphoreGive(transport);
-    if (result != ESP_OK)
+    if (result != ESP_OK) {
+        taskENTER_CRITICAL(&peer_lock);
+        hid_errors++;
+        taskEXIT_CRITICAL(&peer_lock);
         return false;
+    }
 
     while (link == session && phase != RECOVERING && completion == SEND_WAITING) {
-        if (xTaskGetTickCount() - outstanding_since >= pdMS_TO_TICKS(300)) {
-            recover(HID_FAILED);
+        if (xTaskGetTickCount() - outstanding_since >= pdMS_TO_TICKS(phase == READY ? 500 : 2500)) {
+            taskENTER_CRITICAL(&peer_lock);
+            hid_errors++;
+            taskEXIT_CRITICAL(&peer_lock);
+            recover(phase == READY ? HID_FAILED : HANDSHAKE_TIMEOUT);
             return false;
         }
         vTaskDelay(1);
@@ -349,16 +368,33 @@ static bool send_packet(uint8_t id, uint8_t *p, unsigned link)
     return link == session && phase != RECOVERING && ok;
 }
 
-static bool send_neutral(uint8_t *p, unsigned link)
+static bool send_input(const uint8_t *report, unsigned link)
 {
-    memset(p, 0, PAYLOAD);
-    pro_state(pad_neutral, timer++, p);
-    return send_packet(0x30, p, link);
+    uint8_t p[PAYLOAD] = {0};
+    pro_state(report, timer++, p);
+    if (!send_packet(0x30, p, link))
+        return false;
+
+    uint8_t hat = report[2];
+    taskENTER_CRITICAL(&peer_lock);
+    if (link == session && open_ && hat != sent_hat) {
+        if (hat == 2)
+            right_down++;
+        else if (hat == 6)
+            left_down++;
+        if (sent_hat == 2)
+            right_up++;
+        else if (sent_hat == 6)
+            left_up++;
+        sent_hat = hat;
+    }
+    taskEXIT_CRITICAL(&peer_lock);
+    return true;
 }
 
 static void sender_task(void *arg)
 {
-    uint8_t p[PAYLOAD], r[REPORT_LEN];
+    uint8_t r[REPORT_LEN];
     struct reply_frame response;
     bool retry_reply = false;
     TickType_t failed_since = 0, last_handshake_packet = 0;
@@ -369,8 +405,6 @@ static void sender_task(void *arg)
         if (sending) {
             if (completion != SEND_WAITING)
                 sending = false;
-            else if (xTaskGetTickCount() - outstanding_since >= pdMS_TO_TICKS(4000))
-                restart_link(HID_FAILED);
             vTaskDelay(1);
             continue;
         }
@@ -392,7 +426,7 @@ static void sender_task(void *arg)
         if (phase == READY && input_fault) {
             // Drop unsent edges before attempting a neutral report. No script or macro can
             // write until that neutral has completed and a fresh input epoch is enabled.
-            ok = send_neutral(p, link);
+            ok = send_input(pad_neutral, link);
             taskENTER_CRITICAL(&peer_lock);
             if (link == session && phase == READY && ok) {
                 release_fault = 0;
@@ -420,7 +454,7 @@ static void sender_task(void *arg)
             if (now - opened_at < pdMS_TO_TICKS(1000) ||
                 (send_phase == HANDSHAKE && now - last_handshake_packet < pdMS_TO_TICKS(100)))
                 continue;
-            ok = send_neutral(p, link);
+            ok = send_input(pad_neutral, link);
             if (ok)
                 last_handshake_packet = xTaskGetTickCount();
             if (ok && send_phase == NEUTRAL_PENDING) {
@@ -440,9 +474,7 @@ static void sender_task(void *arg)
                     remember_peer(address);
             }
         } else if (phase == READY && bt_input_next(r)) {
-            memset(p, 0, sizeof(p));
-            pro_state(r, timer++, p);
-            ok = send_packet(0x30, p, link);
+            ok = send_input(r, link);
             bt_input_complete(ok);
         } else {
             continue;
@@ -454,11 +486,11 @@ static void sender_task(void *arg)
             TickType_t now = xTaskGetTickCount();
             if (failures++ == 0)
                 failed_since = now;
-            if (link == session && now - failed_since >= pdMS_TO_TICKS(450)) {
-                if (phase == READY && !input_fault)
+            if (link == session && phase == READY && now - failed_since >= pdMS_TO_TICKS(450)) {
+                if (!input_fault)
                     bt_input_abort(HID_FAILED);
                 else
-                    recover(input_fault ? input_fault : HID_FAILED);
+                    recover(input_fault);
             }
             vTaskDelay(pdMS_TO_TICKS(45));
         }
@@ -489,10 +521,11 @@ static void close_link(bool forget_peer)
     taskENTER_CRITICAL(&peer_lock);
     if (open_) {
         observe_queue_fault();
-        if (phase != RECOVERING)
+        if (phase == READY)
             record_fault(LINK_LOST);
         release_fault = 0;
         open_ = paired = false;
+        sent_hat = 8;  // link loss is not a successful release
         session++;
         bt_input_link(false);
         acl_started = xTaskGetTickCount();
@@ -513,8 +546,15 @@ static void hidd_cb(esp_hidd_cb_event_t event, esp_hidd_cb_param_t *param)
 {
     static uint32_t sent, failed;
     if (event == ESP_HIDD_SEND_REPORT_EVT) {
-        if (sending)
+        if (sending && completion == SEND_WAITING &&
+            (!param->send_report.report_id || param->send_report.report_id == expected_report_id)) {
+            if (param->send_report.status != ESP_HIDD_SUCCESS) {
+                taskENTER_CRITICAL(&peer_lock);
+                hid_errors++;
+                taskEXIT_CRITICAL(&peer_lock);
+            }
             completion = param->send_report.status == ESP_HIDD_SUCCESS ? SEND_OK : SEND_FAILED;
+        }
         if (param->send_report.status != ESP_HIDD_SUCCESS && failed++ % 50 == 0)
             ESP_LOGW(TAG, "send %02x failed status %d reason %d (%lu ok)", param->send_report.report_id,
                      param->send_report.status, param->send_report.reason, (unsigned long)sent);
@@ -530,6 +570,14 @@ static void hidd_cb(esp_hidd_cb_event_t event, esp_hidd_cb_param_t *param)
     case ESP_HIDD_INIT_EVT:
         if (param->init.status == ESP_HIDD_SUCCESS)
             esp_bt_hid_device_register_app(&app, &qos, &qos);
+        break;
+    case ESP_HIDD_DEINIT_EVT:
+        if (param->deinit.status == ESP_HIDD_SUCCESS || param->deinit.status == ESP_HIDD_NEED_INIT) {
+            // Bluedroid delivers send callbacks and this profile barrier through BTC in FIFO order.
+            // The disabled profile cannot complete an earlier request after the next init.
+            sending = false;
+            esp_bt_hid_device_init();
+        }
         break;
     case ESP_HIDD_REGISTER_APP_EVT: {
         if (param->register_app.status != ESP_HIDD_SUCCESS)
@@ -548,6 +596,7 @@ static void hidd_cb(esp_hidd_cb_event_t event, esp_hidd_cb_param_t *param)
         if (known_peer)
             memcpy(last_peer, address, sizeof(last_peer));
         retry_delay = pdMS_TO_TICKS(450);
+        recycling_hid = false;
         TickType_t now = xTaskGetTickCount();
         next_retry = now + (param->register_app.in_use ? 0 : retry_delay);
         set_phase(DISCOVERABLE, now);
@@ -561,7 +610,7 @@ static void hidd_cb(esp_hidd_cb_event_t event, esp_hidd_cb_param_t *param)
         if (param->open.status == ESP_HIDD_SUCCESS && param->open.conn_status == ESP_HIDD_CONN_STATE_CONNECTED) {
             xSemaphoreTake(transport, portMAX_DELAY);
             taskENTER_CRITICAL(&peer_lock);
-            if (!open_) {
+            if (!open_ && !recycling_hid) {
                 bt_input_link(false);
                 memcpy(connected_peer, param->open.bd_addr, sizeof(connected_peer));
                 session++;
@@ -577,7 +626,6 @@ static void hidd_cb(esp_hidd_cb_event_t event, esp_hidd_cb_param_t *param)
         } else if (param->open.conn_status == ESP_HIDD_CONN_STATE_DISCONNECTED) {
             taskENTER_CRITICAL(&peer_lock);
             if (phase == PAGING) {
-                record_fault(CONNECT_FAILED);
                 retry_after(xTaskGetTickCount());
             }
             taskEXIT_CRITICAL(&peer_lock);
@@ -614,7 +662,6 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
             if (acl_count++ == 0)
                 acl_started = xTaskGetTickCount();
         } else if (phase == PAGING && memcmp(last_peer, param->acl_conn_cmpl_stat.bda, sizeof(last_peer)) == 0) {
-            record_fault(CONNECT_FAILED);
             retry_after(xTaskGetTickCount());
         }
         taskEXIT_CRITICAL(&peer_lock);
@@ -626,7 +673,6 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
             acl_count--;
         bool lost_hid = open_ && memcmp(connected_peer, param->acl_disconn_cmpl_stat.bda, sizeof(connected_peer)) == 0;
         if (phase == PAGING && memcmp(last_peer, param->acl_disconn_cmpl_stat.bda, sizeof(last_peer)) == 0) {
-            record_fault(CONNECT_FAILED);
             retry_after(xTaskGetTickCount());
         }
         taskEXIT_CRITICAL(&peer_lock);
@@ -659,7 +705,8 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
 
 size_t bt_status(uint8_t *out, size_t cap)
 {
-    uint8_t extension[12] = {0x42, 0x52, 1};
+    uint8_t extension[36] = {0x42, 0x52, 1};
+    memcpy(extension + 12, "HD\x01\x00", 4);
     taskENTER_CRITICAL(&peer_lock);
     uint8_t input_fault = observe_queue_fault();
     bool mounted = paired && phase != RECOVERING;
@@ -671,6 +718,8 @@ size_t bt_status(uint8_t *out, size_t cap)
     uint16_t link = session;
     memcpy(extension + 6, &link, sizeof(link));
     memcpy(extension + 8, &fault_generation, sizeof(fault_generation));
+    uint32_t counters[] = {right_down, right_up, left_down, left_up, hid_errors};
+    memcpy(extension + 16, counters, sizeof(counters));
     taskEXIT_CRITICAL(&peer_lock);
     size_t len = pad_status(out, cap, mounted);
     if (!len || cap - len < sizeof(extension))
@@ -711,9 +760,6 @@ void pad_enter_loader(void)
 void app_main(void)
 {
     pad_init();
-    if (esp_reset_reason() == ESP_RST_SW && restart_fault >= CONNECT_FAILED && restart_fault <= LINK_LOST)
-        record_fault(restart_fault);
-    restart_fault = 0;
     gpio_reset_pin(LED_GPIO);
     gpio_set_direction(LED_GPIO, GPIO_MODE_OUTPUT);
     gpio_set_level(LED_GPIO, 0);

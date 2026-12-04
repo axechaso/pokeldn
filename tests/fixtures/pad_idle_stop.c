@@ -20,7 +20,7 @@ BaseType_t xQueueSend(QueueHandle_t queue, const void *value, TickType_t wait) {
 BaseType_t xQueueReceive(QueueHandle_t queue, void *value, TickType_t wait) { abort(); }
 const esp_app_desc_t *esp_app_get_description(void)
 {
-    static const esp_app_desc_t desc = {"1.3.0-br3"};
+    static const esp_app_desc_t desc = {"1.3.0-br4"};
     return &desc;
 }
 int esp_reset_reason(void) { return ESP_RST_POWERON; }

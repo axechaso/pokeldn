@@ -122,6 +122,12 @@ the version's NUL. Multi-byte integers are little-endian.
 | 6–7 | HID session, increments on open and loss |
 | 8–11 | Fault generation, increments with each fault |
 
+Firmware 1.3.0-br4 adds `48 44 01 00` after the BR prefix, followed by five u32 counters:
+Right presses, Right releases, Left presses, Left releases and HID submission failures.
+The first four count transitions in successful HID 0x30 completions since boot. A lost link
+does not count as a release. These counters measure the board's Bluetooth stack, before the
+receiver or game processes the report.
+
 The guarded REPORT adds the session u16 and fault generation u32 to the existing eight-byte
 payload. The board accepts it only for a ready session with matching values. An eight-byte
 neutral can be used for legacy probing or release. A successful REPORT acknowledges input
@@ -144,15 +150,16 @@ reads, 0x03 report mode, 0x04 trigger times, 0x21 MCU configuration, a plain ACK
 (player lights) marks the controller as taken. A reply goes out ahead of any 0x30.
 
 The classic pad retains up to 32 distinct input states in arrival order from the serial link and
-macro player. Distinct reports keep their arrival spacing with 5 ms of scheduling slack and a
-15 ms minimum dwell. Bluedroid completion advances the queue. The receiver and game have
+macro player. Distinct reports keep their arrival spacing after delivery, up to the 500 ms
+queue age limit. Holds of 50 ms or less allow 5 ms of scheduling slack and use a 15 ms
+minimum dwell. Bluedroid completion advances the queue. The receiver and game have
 their own sampling clocks. A full queue, a report past its 500 ms delivery budget, or prolonged
 radio failure invalidates queued input and requests a neutral release. STOP acknowledges
 once the priority release has been queued. An unchanged controller sends a heartbeat every
 100 ms. Subcommand replies carry the last completed state. After opening HID, the board waits
 1 s before sending neutral heartbeats and becomes ready only after a neutral report completes
-following the player-light reply. Entering sniff mode holds ordinary input reports for 250 ms.
-A tap that completes during that period stays in the queue.
+following the player-light reply. A GAP low-power event suppresses idle heartbeats for
+250 ms. New input states can still be submitted immediately, with a 45 ms backoff on refusal.
 
 The Switch's handshake, in order: 0x02, 0x08, 0x10 at 0x6000 and 0x6050, 0x03 (0x30), 0x04, 0x10 at
 0x6080, 0x6098, 0x8010, 0x603D, 0x6020, 0x40, 0x30 (0), 0x48, 0x21, 0x30 (player 1).
@@ -164,9 +171,10 @@ BOOT briefly to advance the next retry while discoverable. A single existing Cla
 be restored on upgrade. The pad remembers the last receiver to complete the handshake and
 neutral report, and keeps pairing across normal disconnects. The HID virtual-cable host is
 paged at boot. A host restored from a GAP bond gets an initial 450 ms discovery window. If an
-open HID link stalls in the handshake, the board disconnects and resumes discovery. An ACL
-that never opens HID or a stalled controller that cannot finish a disconnect can restart the
-board with the bond retained.
+open HID link stalls in the handshake, the board disconnects and resumes discovery.
+An offline peer or an ACL still awaiting HID leaves the serial link available while paging
+backs off. If an established HID link cannot close or a previous report is still awaiting a
+callback, the board recycles the HID service and keeps both the serial port and its bond.
 
 `pro_report.c` maps the shared report onto the Pro Controller's bytes (dekuNukem
 `bluetooth_hid_notes.md`): sticks 0x800 at rest, 0x700 either way, matching the factory calibration

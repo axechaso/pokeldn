@@ -35,7 +35,7 @@ static void handle(uint8_t kind, const uint8_t *p, size_t len)
     if (kind == REPORT) {
         reply((int8_t)bt_live_report(p, len));
     } else if (kind == STATUS) {
-        uint8_t s[64];
+        uint8_t s[96];
         size_t n = bt_status(s, sizeof(s));
         send_frame(STATUS_REPLY, s, n);
     } else if (kind == COMMAND) {
