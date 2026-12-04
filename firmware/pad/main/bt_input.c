@@ -17,7 +17,7 @@ static uint32_t head, count, flight_head, epoch;
 static uint8_t latest[REPORT_LEN], committed[REPORT_LEN];
 static bool online, in_flight, flight_is_change, delivered, priority_neutral;
 static uint8_t fault;
-static TickType_t last_input, last_change, last_packet;
+static TickType_t last_input, last_submission, flight_at, last_packet;
 static TickType_t backoff_at, backoff_ticks, sniff_at, sniff_ticks;
 
 static void append(TickType_t now)
@@ -159,23 +159,18 @@ static bool prepare(uint8_t *out, TickType_t now)
     } else if (count) {
         const struct change *c = &changes[head % CAPACITY];
         if (delivered) {
-            // Preserve a sparse hold from successful delivery, including one delayed by
-            // congestion. Fast streams get bounded slack so scheduler jitter cannot accumulate.
+            // Measure dwell from the prior accepted submission, excluding its callback delay.
+            // Short intervals can recover up to 5 ms of scheduling jitter per edge.
             TickType_t gap = c->at - last_input;
             TickType_t slack = pdMS_TO_TICKS(5);
             if (gap > slack && gap <= pdMS_TO_TICKS(50))
                 gap -= slack;
             if (gap < pdMS_TO_TICKS(15))
                 gap = pdMS_TO_TICKS(15);
-            // Schedule from producer timestamps. HID callback latency must not accumulate.
-            TickType_t due = c->at;
-            if (gap > slack && gap <= pdMS_TO_TICKS(50))
-                due -= slack;
-            TickType_t guard = last_change + pdMS_TO_TICKS(15);
-            if ((int32_t)(guard - due) > 0)
-                due = guard;
-            // A sparse input arriving after a long idle must not wait for the idle again.
-            if ((int32_t)(due - now) > 0)
+            // An idle interval can absorb backlog instead of passing it to the next press.
+            if (gap > pdMS_TO_TICKS(MAX_AGE_MS))
+                gap = pdMS_TO_TICKS(MAX_AGE_MS);
+            if (now - last_submission < gap)
                 return false;
         }
         memcpy(out, c->report, REPORT_LEN);
@@ -188,6 +183,7 @@ static bool prepare(uint8_t *out, TickType_t now)
         sniff_ticks = 0;
     flight_head = head;
     flight_is_change = count != 0 && !priority_neutral;
+    flight_at = now;
     in_flight = true;
     return true;
 }
@@ -213,17 +209,15 @@ void bt_input_complete(bool accepted)
                 priority_neutral = false;
             } else if (flight_is_change && flight_head == head && count) {
                 struct change *c = &changes[head % CAPACITY];
-                // The in-flight report was transmitted, even if its confirmation arrived late.
-                if (now - c->at >= pdMS_TO_TICKS(MAX_AGE_MS)) {
-                    fail(BT_INPUT_EXPIRED);
-                } else {
-                    memcpy(committed, c->report, REPORT_LEN);
-                    last_change = now;
-                    last_input = c->at;
-                    head++;
-                    count--;
-                    delivered = true;
-                }
+                // A completion proves that this report reached HID. Its UART age includes
+                // radio scheduling, so it must not be rejected after the fact. The age guard
+                // in prepare() still drops reports that sat in the queue before transmission.
+                memcpy(committed, c->report, REPORT_LEN);
+                last_submission = flight_at;
+                last_input = c->at;
+                head++;
+                count--;
+                delivered = true;
             }
         } else {
             backoff_at = now;

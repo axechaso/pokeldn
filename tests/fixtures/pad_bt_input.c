@@ -7,6 +7,7 @@
 const uint8_t pad_neutral[REPORT_LEN] = {0, 0, 8, 128, 128, 128, 128, 0};
 static const uint8_t right[REPORT_LEN] = {0, 0, 2, 128, 128, 128, 128, 0};
 static const uint8_t left[REPORT_LEN] = {0, 0, 6, 128, 128, 128, 128, 0};
+static const uint8_t a_down[REPORT_LEN] = {4, 0, 8, 128, 128, 128, 128, 0};
 static uint32_t now;
 uint32_t xTaskGetTickCount(void) { return now; }
 
@@ -95,6 +96,38 @@ static void check_link_deadlines(void)
     watch.recycling_hid = true;
     watch.phase_started = watch.now;
     assert(bt_link_action(&watch) == WAIT_LINK);
+}
+
+static void rapid_a(unsigned interval)
+{
+    static const unsigned delays[] = {20, 6, 18, 9, 16, 13, 19, 8, 12};
+    uint8_t out[REPORT_LEN];
+    unsigned submissions = 0, callbacks = 0;
+    unsigned callback_at = 0, last_submission = 0;
+    const unsigned edges = 200;
+    start();
+    for (unsigned t = 0; t < edges * interval; t++, now++) {
+        if (t % interval == 0)
+            assert(bt_input_write(t / interval % 2 ? pad_neutral : a_down, NULL));
+        if (callbacks < submissions && t == callback_at) {
+            bt_input_complete(true);
+            callbacks++;
+        }
+        // The HID sender can enqueue the next report only after completion and its poll.
+        if (t % 3 == 0 && bt_input_next(out)) {
+            assert(submissions < edges);
+            assert(memcmp(out, submissions % 2 ? pad_neutral : a_down, REPORT_LEN) == 0);
+            assert(t >= submissions * interval && t - submissions * interval <= 2);
+            if (submissions)
+                assert(t - last_submission >= interval - 5);
+            last_submission = t;
+            callback_at = t + delays[submissions % (sizeof(delays) / sizeof(delays[0]))];
+            submissions++;
+        }
+    }
+    assert(submissions == edges && callbacks == edges);
+    assert(bt_input_drained());
+    assert(!bt_input_fault());
 }
 
 int main(void)
@@ -203,6 +236,29 @@ int main(void)
             bt_input_complete(true);
     }
     assert(delivered == 10000);
+
+    rapid_a(30);
+    rapid_a(50);
+
+    // Accept a report submitted before expiry even if its callback arrives after expiry.
+    // A later edge that never left the queue still expires and forces a neutral report.
+    start();
+    assert(bt_input_write(a_down, NULL));
+    now += 490;
+    expect(a_down);
+    assert(bt_input_write(pad_neutral, NULL));
+    now += 20;
+    bt_input_complete(true);
+    assert(!bt_input_fault());
+    bt_input_latest(out);
+    assert(memcmp(out, a_down, REPORT_LEN) == 0);
+    now += 480;
+    expect(pad_neutral);
+    assert(bt_input_fault() == BT_INPUT_EXPIRED);
+    bt_input_complete(true);
+    assert(bt_input_drained());
+    bt_input_latest(out);
+    assert(memcmp(out, pad_neutral, REPORT_LEN) == 0);
 
     // Entering low power mid-press must not stretch a 150 ms direction to 300 ms.
     bt_input_link(true);

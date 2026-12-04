@@ -13,7 +13,8 @@ def test_bluetooth_input_delivery(tmp_path, fixture, player):
     cc = shlex.split(os.environ.get("CC", ""))
     if not cc:
         cc = [path] if (path := shutil.which("cc") or shutil.which("gcc") or shutil.which("clang")) else []
-    if not cc:
+    cl = shutil.which("cl") if not cc else None
+    if not cc and not cl:
         pytest.skip("no C compiler")
     root = Path(__file__).resolve().parents[1]
     src = root / "firmware/pad/main"
@@ -56,6 +57,12 @@ def test_bluetooth_input_delivery(tmp_path, fixture, player):
     sources = [src / "bt_input.c", root / "tests/fixtures" / fixture]
     if player:
         sources.append(src / "player.c")
-    subprocess.run([*cc, "-std=gnu11", "-DCONFIG_IDF_TARGET_ESP32=1", "-I", str(tmp_path), "-I", str(src),
-                    *map(str, sources), "-o", str(exe)], check=True)
+    if cl:
+        command = [cl, "/nologo", "/std:c11", "/experimental:c11atomics",
+                   "/DCONFIG_IDF_TARGET_ESP32=1",
+                   f"/I{tmp_path}", f"/I{src}", *map(str, sources), f"/Fe:{exe}"]
+    else:
+        command = [*cc, "-std=gnu11", "-DCONFIG_IDF_TARGET_ESP32=1", "-I", str(tmp_path),
+                   "-I", str(src), *map(str, sources), "-o", str(exe)]
+    subprocess.run(command, cwd=tmp_path, check=True)
     subprocess.run([str(exe)], check=True, timeout=10)

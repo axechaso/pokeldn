@@ -75,7 +75,9 @@ static bool known_peer, forget_pending, disconnect_issued, recycling_hid;
 static unsigned acl_count;
 static uint8_t fault, release_fault;
 static uint8_t sent_hat = 8;
+static bool sent_a;
 static uint32_t right_down, right_up, left_down, left_up, hid_errors;
+static uint32_t a_down, a_up;
 static uint32_t fault_generation;
 static atomic_uint opened_at;
 static TickType_t phase_started, acl_started, retry_delay, next_retry;
@@ -376,17 +378,27 @@ static bool send_input(const uint8_t *report, unsigned link)
         return false;
 
     uint8_t hat = report[2];
+    bool a = (p[2] & 0x08) != 0;
     taskENTER_CRITICAL(&peer_lock);
-    if (link == session && open_ && hat != sent_hat) {
-        if (hat == 2)
-            right_down++;
-        else if (hat == 6)
-            left_down++;
-        if (sent_hat == 2)
-            right_up++;
-        else if (sent_hat == 6)
-            left_up++;
-        sent_hat = hat;
+    if (link == session && open_) {
+        if (hat != sent_hat) {
+            if (hat == 2)
+                right_down++;
+            else if (hat == 6)
+                left_down++;
+            if (sent_hat == 2)
+                right_up++;
+            else if (sent_hat == 6)
+                left_up++;
+            sent_hat = hat;
+        }
+        if (a != sent_a) {
+            if (a)
+                a_down++;
+            else
+                a_up++;
+            sent_a = a;
+        }
     }
     taskEXIT_CRITICAL(&peer_lock);
     return true;
@@ -615,6 +627,7 @@ static void hidd_cb(esp_hidd_cb_event_t event, esp_hidd_cb_param_t *param)
                 memcpy(connected_peer, param->open.bd_addr, sizeof(connected_peer));
                 session++;
                 paired = false;
+                sent_a = false;
                 opened_at = xTaskGetTickCount();
                 open_ = true;
                 set_phase(HANDSHAKE, opened_at);
@@ -705,8 +718,9 @@ static void gap_cb(esp_bt_gap_cb_event_t event, esp_bt_gap_cb_param_t *param)
 
 size_t bt_status(uint8_t *out, size_t cap)
 {
-    uint8_t extension[36] = {0x42, 0x52, 1};
+    uint8_t extension[48] = {0x42, 0x52, 1};
     memcpy(extension + 12, "HD\x01\x00", 4);
+    memcpy(extension + 36, "AK\x01\x00", 4);
     taskENTER_CRITICAL(&peer_lock);
     uint8_t input_fault = observe_queue_fault();
     bool mounted = paired && phase != RECOVERING;
@@ -720,6 +734,8 @@ size_t bt_status(uint8_t *out, size_t cap)
     memcpy(extension + 8, &fault_generation, sizeof(fault_generation));
     uint32_t counters[] = {right_down, right_up, left_down, left_up, hid_errors};
     memcpy(extension + 16, counters, sizeof(counters));
+    uint32_t a_counters[] = {a_down, a_up};
+    memcpy(extension + 40, a_counters, sizeof(a_counters));
     taskEXIT_CRITICAL(&peer_lock);
     size_t len = pad_status(out, cap, mounted);
     if (!len || cap - len < sizeof(extension))
