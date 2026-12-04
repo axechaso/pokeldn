@@ -167,8 +167,13 @@ static bool prepare(uint8_t *out, TickType_t now)
                 gap -= slack;
             if (gap < pdMS_TO_TICKS(15))
                 gap = pdMS_TO_TICKS(15);
-            TickType_t dwell = gap < pdMS_TO_TICKS(MAX_AGE_MS) ? gap : pdMS_TO_TICKS(MAX_AGE_MS);
-            TickType_t due = last_change + dwell;
+            // Schedule from producer timestamps. HID callback latency must not accumulate.
+            TickType_t due = c->at;
+            if (gap > slack && gap <= pdMS_TO_TICKS(50))
+                due -= slack;
+            TickType_t guard = last_change + pdMS_TO_TICKS(15);
+            if ((int32_t)(guard - due) > 0)
+                due = guard;
             // A sparse input arriving after a long idle must not wait for the idle again.
             if ((int32_t)(due - now) > 0)
                 return false;
